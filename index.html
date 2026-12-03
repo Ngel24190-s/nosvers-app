@@ -3479,8 +3479,11 @@ body.africa-mode .mobile-topbar-title::after {
     <button class="btn-action btn-primary" onclick="openModalHuerto()">+ Nouvelle parcelle</button>
     <button class="btn-action btn-secondary" onclick="resetHuerto()">🔄 Nouvelle saison</button>
     <span style="font-size:0.75rem;color:var(--texte-doux);margin-left:auto" id="huertoCount"></span>
+    <button class="btn-action btn-secondary" onclick="refreshHuerto(true)">Actualiser</button>
+    <span id="huertoSyncStatus" role="status" style="width:100%"></span>
   </div>
 
+  <details id="huertoLegacy" hidden style="margin-bottom:1rem"><summary>Anciennes planches de cet appareil (copie locale)</summary><div id="huertoLegacyList"></div></details>
   <div class="rotation-warning" id="rotationWarning" style="display:none">
     <strong>⚠️ Alertas de rotación</strong>
     <div id="rotationWarningText"></div>
@@ -3498,7 +3501,7 @@ body.africa-mode .mobile-topbar-title::after {
   </div>
 
   <div class="huerto-grid-wrap">
-    <div class="huerto-grid" id="huertoGrid" style="grid-template-columns: repeat(3, 1fr)">
+    <div class="huerto-grid" id="huertoGrid" style="grid-template-columns: repeat(auto-fit,minmax(min(100%,150px),1fr))">
     </div>
   </div>
 </div>
@@ -4159,7 +4162,9 @@ async function api(action, body = null) {
   const r = await fetch(url, opts);
   if (!r.ok) {
     const txt = await r.text();
-    throw new Error('HTTP ' + r.status + ' – ' + txt);
+    const error = new Error('HTTP ' + r.status + ' – ' + txt);
+    error.status = r.status;
+    throw error;
   }
   return r.json();
 }
@@ -4203,6 +4208,7 @@ async function doLogin() {
 }
 
 function logout() {
+  clearHuertoSession();
   deactivateAfricaMode();
   sessionStorage.removeItem('nv_token');
   sessionStorage.removeItem('nv_user');
@@ -4297,6 +4303,7 @@ function goTo(id) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
   // Cuando se abre la seccion etat, recargar desde MySQL
   if (id === 'etat') loadEtat();
+  if (id === 'huerto') refreshHuerto(true);
 }
 
 function toggleSidebar() {
@@ -5247,182 +5254,187 @@ const FAMILIAS = {
   'vide':          { label: 'Vide/Repos',    ex: 'Parcelle en jachère ou préparation' },
 };
 
-let parcelles = JSON.parse(localStorage.getItem('nv_parcelles') || '[]');
-let editingParcelle = null;
-
-function saveParcelles() {
-  localStorage.setItem('nv_parcelles', JSON.stringify(parcelles));
+let parcelles = [];
+let revisionHuerto = null, lectureHuerto = null, ecritureHuerto = false, sessionHuerto = 0;
+let editHuerto = null;
+const codeHuerto = /^[1-6]\.[1-9][0-9]{0,2}$/;
+const copieHuerto = v => JSON.parse(JSON.stringify(v));
+const texteHuerto = v => String(v ?? '').replace(/[&<>"']/g, c =>
+  ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
+const idHuerto = id => document.getElementById(id);
+function ancienHuerto() {
+  try {
+    const beds = JSON.parse(localStorage.getItem('nv_parcelles') || '[]');
+    return Array.isArray(beds) ? beds : [];
+  } catch { return []; }
 }
+function messageHuerto(message, modal = false) {
+  const box = (modal && idHuerto('huertoMessageModal')) || idHuerto('huertoSyncStatus');
+  if (box) box.textContent = message;
+}
+function clearHuertoSession() {
+  ++sessionHuerto;
+  parcelles = [];
+  revisionHuerto = null; lectureHuerto = null; ecritureHuerto = false; editHuerto = null;
+  renderHuerto();
+  messageHuerto('');
+}
+function appliquerHuerto(state) {
+  if (!Number.isSafeInteger(state.revision) || !Array.isArray(state.planchas)
+      || state.planchas.some(p => typeof p?.nom !== 'string' || !codeHuerto.test(p.nom))) {
+    throw new Error('Invalid shared plan');
+  }
+  if (revisionHuerto !== null && state.revision < revisionHuerto) return;
+  parcelles = state.planchas.sort((a,b) => Number(a.nom.split('.')[0])-Number(b.nom.split('.')[0])
+    || Number(a.nom.split('.')[1])-Number(b.nom.split('.')[1]));
+  revisionHuerto = state.revision;
+  renderHuerto();
+}
+async function refreshHuerto(show = false) {
+  if (!sessionStorage.getItem('nv_token') || ecritureHuerto) return false;
+  if (lectureHuerto) return lectureHuerto;
+  const epoch = sessionHuerto;
+  if (show) messageHuerto('Chargement du plan partagé…');
+  const pending = api('huerto_plano_get').then(state => {
+    if (epoch !== sessionHuerto) return false;
+    appliquerHuerto(state);
+    messageHuerto('Plan partagé à jour');
+    return true;
+  }).catch(() => {
+    if (epoch === sessionHuerto) messageHuerto(revisionHuerto === null
+      ? 'Plan partagé indisponible. Réessayez avec Actualiser.'
+      : 'Connexion indisponible. Dernière version affichée.');
+    return false;
+  }).finally(() => { if (lectureHuerto === pending) lectureHuerto = null; });
+  lectureHuerto = pending;
+  return pending;
+}
+function syncVisibleHuerto() {
+  if (!document.hidden && idHuerto('sec-huerto')?.classList.contains('active')) void refreshHuerto();
+}
+document.addEventListener('visibilitychange', syncVisibleHuerto);
+window.addEventListener('focus', syncVisibleHuerto);
+setInterval(syncVisibleHuerto, 5000);
 
 function renderHuerto() {
-  const grid = document.getElementById('huertoGrid');
-  const count = document.getElementById('huertoCount');
+  const grid = idHuerto('huertoGrid');
   if (!grid) return;
-
-  const actives = parcelles.filter(p => p.cultivo && p.cultivo !== 'Vide');
-  if (count) count.textContent = actives.length + ' parcelles cultivées';
-
-  // Check rotation warnings
-  checkRotations();
-
-  grid.innerHTML = parcelles.map((p, i) => {
-    const fam = p.famille || 'vide';
-    const famLabel = FAMILIAS[fam]?.label || fam;
-    const isEmpty = !p.cultivo || p.cultivo === 'Vide' || fam === 'vide';
-    const rotAlert = p.rotation_warning ? '<span class="parcelle-alerte" title="Rotation conseillée">⚠️</span>' : '';
-    return `<div class="parcelle ${isEmpty ? 'vide' : ''}" onclick="editParcelle(${i})">
-      ${rotAlert}
-      <div class="parcelle-num">Parcelle ${p.nom || (i+1)}</div>
-      <div class="parcelle-cultivo">${p.cultivo || '+ Ajouter'}</div>
-      ${!isEmpty ? `<span class="parcelle-famille fam-${fam}">${famLabel}</span>` : ''}
-      ${p.date_semis ? `<div class="parcelle-date">Semis: ${p.date_semis}</div>` : ''}
-      ${p.statut ? `<div class="parcelle-date">${p.statut}</div>` : ''}
-    </div>`;
-  }).join('') + `<div class="parcelle vide" onclick="addParcelle()" style="display:flex;align-items:center;justify-content:center;font-size:1.5rem;color:var(--texte-doux)">+</div>`;
-}
-
-function checkRotations() {
-  const warnings = [];
-  parcelles.forEach((p, i) => {
-    if (!p.famille || p.famille === 'vide') return;
-    // Check historique for same family in last 2 seasons
-    if (p.historique && p.historique.length > 0) {
-      const lastSeason = p.historique[p.historique.length - 1];
-      if (lastSeason.famille === p.famille) {
-        p.rotation_warning = true;
-        warnings.push(`Parcelle ${p.nom || (i+1)}: ${FAMILIAS[p.famille]?.label} déjà cultivée la saison dernière`);
-      } else {
-        p.rotation_warning = false;
-      }
-    }
-  });
-
-  const warnEl = document.getElementById('rotationWarning');
-  const warnText = document.getElementById('rotationWarningText');
-  if (warnings.length > 0 && warnEl && warnText) {
-    warnEl.style.display = 'block';
-    warnText.innerHTML = warnings.map(w => `• ${w}`).join('<br>');
-  } else if (warnEl) {
-    warnEl.style.display = 'none';
+  const count = idHuerto('huertoCount');
+  if (count) count.textContent = parcelles.filter(p => p.cultivo && p.cultivo !== 'Vide').length + ' planches cultivées';
+  grid.innerHTML = parcelles.map(p =>
+    `<button type="button" class="parcelle ${p.cultivo ? '' : 'vide'}" onclick="editParcelle('${texteHuerto(p.nom)}')">
+      <span class="parcelle-num">Planche ${texteHuerto(p.nom)}</span>
+      <span class="parcelle-cultivo">En place : ${texteHuerto(p.cultivo || 'vide')}</span>
+      ${p.date_semis ? `<span class="parcelle-date">Semis : ${texteHuerto(p.date_semis)}</span>` : ''}
+      ${p.statut ? `<span class="parcelle-date">${texteHuerto(p.statut)}</span>` : ''}
+      <span class="parcelle-date">Prévu : ${texteHuerto(p.culture_suivante || 'non renseigné')}${p.date_suivante ? ' · '+texteHuerto(p.date_suivante) : ''}</span>
+    </button>`).join('') || '<p>Aucune planche partagée.</p>';
+  const hints = idHuerto('rotationWarning'), hint = idHuerto('rotationWarningText');
+  const messages = parcelles.filter(p => p.famille && p.famille !== 'vide' && p.historique?.at(-1)?.famille === p.famille)
+    .map(p => 'Planche ' + p.nom + ': ' + (FAMILIAS[p.famille]?.label || p.famille) + ' déjà cultivée la saison précédente');
+  if (hints && hint) { hints.style.display = messages.length ? 'block' : 'none'; hint.textContent = messages.join(' · '); }
+  const old = ancienHuerto(), details = idHuerto('huertoLegacy'), list = idHuerto('huertoLegacyList');
+  if (details && list) {
+    details.hidden = !old.length;
+    list.innerHTML = '<p>La copie locale reste intacte. Choisissez un code pour transférer une planche une seule fois.</p>' +
+      old.map((p,i) => `<button type="button" class="btn-action btn-secondary" onclick="importHuertoLegacy(${i})">Copier ${texteHuerto(p?.nom || i+1)} · ${texteHuerto(p?.cultivo || 'vide')}</button>`).join(' ');
   }
 }
-
-function addParcelle() {
-  editingParcelle = null;
-  openModalParcelle(null, parcelles.length);
+function openModalHuerto() { openModalParcelle(null); }
+function editParcelle(code) {
+  const bed = parcelles.find(p => p.nom === code);
+  if (bed) openModalParcelle(bed, code);
 }
-
-function editParcelle(idx) {
-  editingParcelle = idx;
-  openModalParcelle(parcelles[idx], idx);
+function importHuertoLegacy(i) {
+  const bed = ancienHuerto()[i];
+  if (bed) openModalParcelle(bed);
 }
-
-function openModalHuerto() {
-  addParcelle();
-}
-
-function openModalParcelle(p, idx) {
-  const title = document.getElementById('modalTitle');
-  const body = document.getElementById('modalBody');
-  if (!title || !body) return;
-
-  title.textContent = p ? `Parcelle ${p.nom || (idx+1)}` : 'Nouvelle parcelle';
-
-  const famOptions = Object.entries(FAMILIAS).map(([k, v]) =>
-    `<option value="${k}" ${p?.famille === k ? 'selected' : ''}>${v.label}</option>`
-  ).join('');
-
-  const hist = p?.historique?.length > 0 ? `
-    <div class="parcelle-historique">
-      <strong>Historique rotations:</strong>
-      ${p.historique.map(h => `<div class="hist-item"><span>${h.saison}</span><span>${h.cultivo} · ${FAMILIAS[h.famille]?.label || h.famille}</span></div>`).join('')}
-    </div>` : '';
-
+function openModalParcelle(p, original = null) {
+  if (revisionHuerto === null) { messageHuerto('Actualisez le plan avant de le modifier.'); return; }
+  const body = idHuerto('modalBody');
+  if (!body) return;
+  editHuerto = {original, historique:copieHuerto(p?.historique || []).slice(-12),
+    revision:revisionHuerto, base:copieHuerto(parcelles)};
+  idHuerto('modalTitle').textContent = original ? 'Planche ' + original : 'Nouvelle planche';
+  const options = Object.entries(FAMILIAS).map(([k,v]) =>
+    `<option value="${k}" ${(p?.famille || 'vide') === k ? 'selected' : ''}>${texteHuerto(v.label)}</option>`).join('');
+  const history = editHuerto.historique.map(h=>`<div>${texteHuerto(h.saison)} · ${texteHuerto(h.cultivo)}</div>`).join('');
   body.innerHTML = `<div class="parcelle-form">
-    <label>Nom / Numéro</label>
-    <input id="pNom" value="${p?.nom || ''}" placeholder="Ex: A1, Bancal Nord, Serre...">
-    <label>Cultivo actuel</label>
-    <input id="pCultivo" value="${p?.cultivo || ''}" placeholder="Ex: Tomates cerises, Courgettes...">
-    <label>Famille botanique</label>
-    <select id="pFamille">${famOptions}</select>
-    <label>Date de semis / plantation</label>
-    <input id="pDate" type="date" value="${p?.date_semis || ''}">
-    <label>Statut</label>
-    <input id="pStatut" value="${p?.statut || ''}" placeholder="Ex: En fleur, Récolte début juillet...">
-    <label>Notes</label>
-    <textarea id="pNotes" rows="2" placeholder="Observations, traitements...">${p?.notes || ''}</textarea>
-    ${hist}
-    <div style="display:flex;gap:0.5rem;margin-top:1.2rem">
-      <button class="btn-action btn-primary" style="flex:1" onclick="saveParcelle(${idx})">Sauvegarder</button>
-      ${p ? `<button class="btn-action btn-secondary" onclick="archiveParcelle(${idx})">📦 Archiver saison</button>` : ''}
-      ${p ? `<button class="btn-action btn-secondary" onclick="deleteParcelle(${idx})" style="color:#c0392b;border-color:#c0392b">Supprimer</button>` : ''}
-    </div>
-  </div>`;
-
-  document.getElementById('overlay').classList.add('open');
+    <label for="pNom">Code jardin.planche</label><input id="pNom" value="${texteHuerto(original ?? (codeHuerto.test(p?.nom || '') ? p.nom : ''))}" placeholder="Ex. 1.1" ${original ? 'readonly' : ''}>
+    <label for="pCultivo">Culture en place</label><input id="pCultivo" value="${texteHuerto(p?.cultivo)}">
+    <label for="pFamille">Famille botanique</label><select id="pFamille">${options}</select>
+    <label for="pDate">Date de semis / plantation réelle</label><input id="pDate" type="date" value="${texteHuerto(p?.date_semis)}">
+    <label for="pStatut">Statut</label><input id="pStatut" value="${texteHuerto(p?.statut)}">
+    <label for="pSuivante">Culture prévue</label><input id="pSuivante" value="${texteHuerto(p?.culture_suivante)}">
+    <label for="pDateSuivante">Date prévue</label><input id="pDateSuivante" type="date" value="${texteHuerto(p?.date_suivante)}">
+    <label for="pNotes">Notes</label><textarea id="pNotes" rows="2">${texteHuerto(p?.notes)}</textarea>
+    ${history ? '<div class="parcelle-historique"><strong>Rotations</strong>'+history+'</div>' : ''}
+    <div id="huertoMessageModal" role="status"></div>
+    <div style="display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem">
+      <button id="huertoSaveButton" class="btn-action btn-primary" onclick="saveParcelle()">Sauvegarder</button>
+      ${original ? '<button class="btn-action btn-secondary" onclick="archiveParcelle()">Archiver la culture</button><button class="btn-action btn-secondary" onclick="deleteParcelle()">Supprimer la planche</button>' : ''}
+    </div></div>`;
+  idHuerto('overlay').classList.add('open');
 }
-
-function saveParcelle(idx) {
-  const p = {
-    nom: document.getElementById('pNom').value.trim(),
-    cultivo: document.getElementById('pCultivo').value.trim(),
-    famille: document.getElementById('pFamille').value,
-    date_semis: document.getElementById('pDate').value,
-    statut: document.getElementById('pStatut').value.trim(),
-    notes: document.getElementById('pNotes').value.trim(),
-    historique: parcelles[idx]?.historique || [],
-    rotation_warning: false,
-  };
-  if (idx < parcelles.length) {
-    parcelles[idx] = p;
-  } else {
-    parcelles.push(p);
-  }
-  saveParcelles();
-  renderHuerto();
-  closeModal();
-}
-
-function archiveParcelle(idx) {
-  const p = parcelles[idx];
-  if (!p.cultivo || p.cultivo === 'Vide') return;
-  const saison = new Date().getFullYear() + ' S' + (new Date().getMonth() < 6 ? '1' : '2');
-  if (!p.historique) p.historique = [];
-  p.historique.push({ saison, cultivo: p.cultivo, famille: p.famille });
-  if (p.historique.length > 4) p.historique.shift();
-  // Reset current season
-  p.cultivo = '';
-  p.famille = 'vide';
-  p.date_semis = '';
-  p.statut = '';
-  saveParcelles();
-  renderHuerto();
-  closeModal();
-}
-
-function deleteParcelle(idx) {
-  if (confirm('Supprimer cette parcelle ?')) {
-    parcelles.splice(idx, 1);
-    saveParcelles();
-    renderHuerto();
-    closeModal();
+async function persistHuerto(beds, revision, editor = null) {
+  if (ecritureHuerto || revision === null) return false;
+  const epoch = sessionHuerto, button = idHuerto('huertoSaveButton');
+  ecritureHuerto = true;
+  if (button) button.disabled = true;
+  let conflict = false;
+  try {
+    const state = await api('huerto_plano_set', {revision, planchas:beds});
+    if (epoch !== sessionHuerto) return false;
+    appliquerHuerto(state);
+    messageHuerto('Plan partagé enregistré');
+    if (editor && editHuerto === editor) { editHuerto = null; closeModal(); }
+    return true;
+  } catch (error) {
+    if (epoch !== sessionHuerto) return false;
+    conflict = error.status === 409;
+    messageHuerto(conflict
+      ? 'Plan modifié ailleurs. Rien n’a été écrasé. Copiez votre saisie si nécessaire, fermez la fiche puis rouvrez-la sur la version actualisée.'
+      : 'Enregistrement non confirmé. Votre saisie reste ici. Vérifiez la connexion puis réessayez.', !!editor);
+    return false;
+  } finally {
+    if (epoch === sessionHuerto) {
+      ecritureHuerto = false;
+      if (button) button.disabled = false;
+      if (conflict && editor) void refreshHuerto();
+    }
   }
 }
-
+function saveParcelle() {
+  const e = editHuerto;
+  if (!e) return;
+  const read = id => idHuerto(id).value.trim();
+  const code = e.original || read('pNom');
+  if (!codeHuerto.test(code)) { messageHuerto('Utilisez jardin.planche : par ex. 1.1 ou 6.12.',true); return; }
+  if (!e.original && e.base.some(p => p.nom === code)) { messageHuerto('Ce code existe déjà. Ouvrez la planche existante.',true); return; }
+  const p = {nom:code,cultivo:read('pCultivo'),famille:read('pFamille'),date_semis:read('pDate'),
+    statut:read('pStatut'),notes:read('pNotes'),culture_suivante:read('pSuivante'),date_suivante:read('pDateSuivante'),
+    historique:e.historique};
+  void persistHuerto(e.original ? e.base.map(b => b.nom === e.original ? p : b) : [...e.base,p],e.revision,e);
+}
+function huertoArchive(p) {
+  if (!p.cultivo || p.cultivo === 'Vide') return p;
+  const d = new Date();
+  const h = {saison:d.getFullYear()+' S'+(d.getMonth()<6 ? '1':'2'),cultivo:p.cultivo,famille:p.famille || 'vide'};
+  return {...p,historique:[...(p.historique || []),h].slice(-12),cultivo:'',famille:'vide',date_semis:'',statut:''};
+}
+function archiveParcelle() {
+  const e = editHuerto;
+  if (!e?.original || !confirm('Archiver la culture en place en conservant la culture prévue ?')) return;
+  void persistHuerto(e.base.map(p => p.nom === e.original ? huertoArchive(p) : p),e.revision,e);
+}
+function deleteParcelle() {
+  const e = editHuerto;
+  if (!e?.original || !confirm('Supprimer cette planche pour tous les utilisateurs du plan ?')) return;
+  void persistHuerto(e.base.filter(p => p.nom !== e.original),e.revision,e);
+}
 function resetHuerto() {
-  if (confirm('Archiver toutes les parcelles pour nouvelle saison ?')) {
-    const saison = new Date().getFullYear() + ' S' + (new Date().getMonth() < 6 ? '1' : '2');
-    parcelles.forEach(p => {
-      if (p.cultivo && p.cultivo !== 'Vide') {
-        if (!p.historique) p.historique = [];
-        p.historique.push({ saison, cultivo: p.cultivo, famille: p.famille });
-        if (p.historique.length > 4) p.historique.shift();
-        p.cultivo = ''; p.famille = 'vide'; p.date_semis = ''; p.statut = '';
-      }
-    });
-    saveParcelles();
-    renderHuerto();
-  }
+  if (revisionHuerto === null || !confirm('Archiver les cultures en place pour tous les utilisateurs ? Les plantations prévues sont conservées.')) return;
+  void persistHuerto(parcelles.map(huertoArchive),revisionHuerto);
 }
 
 function getHuertoContext() {

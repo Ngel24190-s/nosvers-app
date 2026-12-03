@@ -145,6 +145,69 @@ switch ($action) {
         echo json_encode(['ok' => true]);
         break;
 
+    // Farm-wide plan, behind the same login check as the other farm actions.
+    case 'huerto_plano_get':
+        header('Cache-Control: no-store');
+        $plan = $pdo->query("SELECT revision, contenido FROM huerto_plano WHERE id = 1")->fetch(PDO::FETCH_ASSOC);
+        echo json_encode(['revision' => $plan ? (int)$plan['revision'] : 0,
+            'planchas' => $plan ? json_decode($plan['contenido'], true) : []]);
+        break;
+
+    case 'huerto_plano_set':
+        header('Cache-Control: no-store');
+        $raw = $_SERVER['REQUEST_METHOD'] === 'POST' ? file_get_contents('php://input', false, null, 0, 262145) : '';
+        $data = is_string($raw) && strlen($raw) <= 262144 ? json_decode($raw, true) : null;
+        $version = $data['revision'] ?? null;
+        $beds = $data['planchas'] ?? null;
+        $valid = is_int($version) && $version >= 0 && is_array($beds) && array_values($beds) === $beds && count($beds) <= 500;
+        $codes = [];
+        if ($valid) {
+            foreach ($beds as $bed) {
+                if (!is_array($bed) || !is_string($bed['nom'] ?? null) ||
+                    !preg_match('/\A[1-6]\.[1-9][0-9]{0,2}\z/', $bed['nom']) || isset($codes[$bed['nom']])) {
+                    $valid = false;
+                    break;
+                }
+                $codes[$bed['nom']] = true;
+                foreach (['cultivo', 'famille', 'date_semis', 'statut', 'notes', 'culture_suivante', 'date_suivante'] as $field) {
+                    if (isset($bed[$field]) && (!is_string($bed[$field]) || strlen($bed[$field]) > 4096)) {
+                        $valid = false;
+                        break 2;
+                    }
+                }
+                $history = $bed['historique'] ?? [];
+                if (!is_array($history) || array_values($history) !== $history || count($history) > 12) {
+                    $valid = false;
+                    break;
+                }
+                foreach ($history as $entry) {
+                    if (!is_array($entry)) { $valid = false; break 2; }
+                    foreach (['saison', 'cultivo', 'famille'] as $field) {
+                        if (!is_string($entry[$field] ?? null) || strlen($entry[$field]) > 4096) {
+                            $valid = false;
+                            break 3;
+                        }
+                    }
+                }
+            }
+        }
+        if (!$valid) {
+            http_response_code(400);
+            echo json_encode(['error' => 'Codes de planches invalides ou en double']);
+            break;
+        }
+        $json = json_encode($beds, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        $pdo->exec("INSERT INTO huerto_plano (id, revision, contenido) VALUES (1, 0, '[]') ON DUPLICATE KEY UPDATE id = id");
+        $stmt = $pdo->prepare("UPDATE huerto_plano SET revision = revision + 1, contenido = :contenu WHERE id = 1 AND revision = :revision");
+        $stmt->execute([':contenu' => $json, ':revision' => $version]);
+        if ($stmt->rowCount() !== 1) {
+            http_response_code(409);
+            echo json_encode(['error' => 'Le plan a été modifié dans une autre session']);
+            break;
+        }
+        echo json_encode(['revision' => $version + 1, 'planchas' => $beds]);
+        break;
+
     case 'agente':
         $data = json_decode(file_get_contents('php://input'), true);
         if (empty($data['system'])) {
